@@ -1920,6 +1920,15 @@ async def upload_document(token: str, file: UploadFile = File(...), author: str 
         return {"success": False, "error": str(e)}
 
 
+def _content_disposition(kind, fname):
+    """En-tête de téléchargement compatible avec les noms accentués / tirets (– é ²…) : nom ASCII + nom UTF-8."""
+    import unicodedata
+    from urllib.parse import quote
+    ascii_name = unicodedata.normalize("NFKD", fname).encode("ascii", "ignore").decode("ascii")
+    ascii_name = re.sub(r'[^A-Za-z0-9._ ()-]+', "_", ascii_name).strip() or "document.pdf"
+    return f"{kind}; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(fname, safe='')}"
+
+
 @app.get("/pebepc/mission/{token}/documents/{attachment_id}")
 def download_document(token: str, attachment_id: int, inline: int = 0):
     try:
@@ -1944,7 +1953,7 @@ def download_document(token: str, attachment_id: int, inline: int = 0):
         return Response(
             content=base64.b64decode(raw),
             media_type=a.get("mimetype", "application/octet-stream"),
-            headers={"Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{fname}"',
+            headers={"Content-Disposition": _content_disposition("inline" if inline else "attachment", fname),
                      "Access-Control-Allow-Origin": "*"},
         )
     except Exception as e:
