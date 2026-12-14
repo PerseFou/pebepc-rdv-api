@@ -159,6 +159,8 @@ class SubmitRequest(BaseModel):
     cle: Optional[bool] = False
     cle_adresse: Optional[str] = ""
     infos_supp: Optional[str] = ""
+    # Commande sans créneau (ex. certificat électrique) : disponibilités en texte libre
+    disponibilites: Optional[str] = ""
 
 
 class RefuseRequest(BaseModel):
@@ -756,6 +758,14 @@ def submit_rdv(req: SubmitRequest):
         logging.info(f"submit_rdv: {req.prenom} {req.nom} / svc={svc} express={is_express}")
         uid, models = odoo_connect()
 
+        # Commande sans créneau : RDV « À PLANIFIER » posé tôt le matin du jour de la commande
+        # (hors des créneaux proposés), l'équipe fixe ensuite la date depuis le dashboard.
+        a_planifier = not (req.start_utc or "").strip()
+        if a_planifier:
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            req.start_utc, req.stop_utc = f"{today} 05:00:00", f"{today} 05:30:00"
+        plan_prefix = "À PLANIFIER — " if a_planifier else ""
+
         def find_or_create_partner(email, name, phone=""):
             existing = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, "res.partner", "search_read",
                 [[["email", "=ilike", email.strip()]]],
@@ -838,7 +848,10 @@ def submit_rdv(req: SubmitRequest):
         experts, expert_user_id, attrib_note = {}, None, ""
         try:
             experts = _load_experts(uid, models)
-            expert_user_id, attrib_note = _pick_expert(uid, models, experts, req)
+            if a_planifier:
+                attrib_note = "Commande sans créneau : date et experte à fixer depuis le dashboard." + (f" Disponibilités : {req.disponibilites.strip()}" if (req.disponibilites or "").strip() else "")
+            else:
+                expert_user_id, attrib_note = _pick_expert(uid, models, experts, req)
         except Exception as e:
             logging.warning(f"Attribution experte: {e}")
         expert_partner_id = experts[expert_user_id]["partner_id"] if expert_user_id else None
@@ -864,6 +877,8 @@ def submit_rdv(req: SubmitRequest):
             if req.fact_nom:   x_infos += f"\nNom : {req.fact_nom}"
             if req.fact_email: x_infos += f"\nEmail : {req.fact_email}"
             if req.fact_tva:   x_infos += f"\nTVA : {req.fact_tva}"
+        if (req.disponibilites or "").strip():
+            x_infos += f"\n\nDisponibilités : {' '.join(req.disponibilites.split())}"
         if is_express:
             x_infos += "\n\nEXPRESS : Oui"
         if is_pack:
@@ -952,7 +967,7 @@ def submit_rdv(req: SubmitRequest):
                     if place_id not in partner_ids: partner_ids.append(place_id)
                 express_prefix = "⚡ EXPRESS — " if is_express else ""
                 event_id = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, "calendar.event", "create", [{
-                    "name": f"{partner_prefix}{express_prefix}Certificat Electrique — {req.type_bien} {req.superficie} — {adresse}",
+                    "name": f"{plan_prefix}{partner_prefix}{express_prefix}Certificat Electrique — {req.type_bien} {req.superficie} — {adresse}",
                     "start": req.start_utc, "stop": req.stop_utc,
                     "description": f"Creneau : {req.creneau_label}\nAdresse : {adresse}\n\n{x_infos}",
                     "partner_ids": [[6, 0, partner_ids]],
@@ -981,7 +996,7 @@ def submit_rdv(req: SubmitRequest):
 
         express_prefix = "⚡ EXPRESS — " if is_express else ""
         pack_suffix = " [PEB + Élec]" if is_pack else ""
-        event_name = f"{partner_prefix}{express_prefix}PEB{pack_suffix} — {req.type_bien} {req.superficie} — {adresse}"
+        event_name = f"{plan_prefix}{partner_prefix}{express_prefix}PEB{pack_suffix} — {req.type_bien} {req.superficie} — {adresse}"
 
         event_id = models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, "calendar.event", "create", [{
             "name": event_name,
