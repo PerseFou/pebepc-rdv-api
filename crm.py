@@ -1,0 +1,403 @@
+"""CRM « Suivi des demandes » PEB Pulse.
+
+Tout ce qu'Odoo Online ne peut pas faire sans code Studio vit ici :
+  - création (une seule fois) du modèle x_peb_demande et de ses champs ;
+  - import des RDV du site en demandes et conversion automatique ;
+  - réception du traceur de formulaires (POST /pebepc/crm/track).
+La page /crm (vue QWeb) lit et écrit ensuite directement dans Odoo.
+"""
+import asyncio
+import json
+import logging
+import os
+import re
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from fastapi import APIRouter, Request
+from pydantic import BaseModel
+
+from odoo_client import odoo_connect, ODOO_DB, ODOO_PASSWORD
+
+MODEL = "x_peb_demande"
+FMT = "%Y-%m-%d %H:%M:%S"
+ACTIF = os.getenv("CRM_ACTIF", "1") == "1"
+_LOCK = threading.Lock()          # une seule création / mise à jour de demande à la fois
+_PRET = False
+
+router = APIRouter()
+
+# (nom, libellé, type, modèle lié)
+CHAMPS = [
+    ("x_name", "Nom affiché", "char", None),
+    ("x_studio_email", "Email", "char", None),
+    ("x_studio_emails", "Tous les emails", "char", None),
+    ("x_studio_nom", "Nom", "char", None),
+    ("x_studio_tel", "Téléphone", "char", None),
+    ("x_studio_tel9", "Téléphone (9 derniers chiffres)", "char", None),
+    ("x_studio_adresse", "Adresse du bien", "char", None),
+    ("x_studio_type_client", "Type de client", "char", None),
+    ("x_studio_mission", "Mission", "char", None),
+    ("x_studio_message", "Message", "text", None),
+    ("x_studio_payload", "Champs saisis (JSON)", "text", None),
+    ("x_studio_source", "Source", "char", None),
+    ("x_studio_lead_key", "Clé de session", "char", None),
+    ("x_studio_soumis", "Formulaire envoyé", "boolean", None),
+    ("x_studio_date", "Date de la demande", "datetime", None),
+    ("x_studio_last_seen", "Dernière activité", "datetime", None),
+    ("x_studio_page", "Page", "char", None),
+    ("x_studio_canal", "Canal", "char", None),
+    ("x_studio_referrer", "Referrer", "char", None),
+    ("x_studio_landing", "Page d'arrivée", "char", None),
+    ("x_studio_utm", "UTM", "char", None),
+    ("x_studio_statut", "Statut", "char", None),
+    ("x_studio_rdv", "RDV relié", "many2one", "calendar.event"),
+    ("x_studio_events_vus", "RDV déjà traités", "char", None),
+    ("x_studio_etape", "Étape manuelle", "char", None),
+    ("x_studio_relance_nb", "Nombre de relances", "integer", None),
+    ("x_studio_relance_date", "Dernière relance", "datetime", None),
+    ("x_studio_note", "Notes", "text", None),
+    ("x_studio_motif_perte", "Motif de perte", "char", None),
+    ("x_studio_doublon_de", "Doublon de", "many2one", MODEL),
+    ("x_studio_pas_doublon", "Ne pas regrouper", "boolean", None),
+    ("x_studio_factures", "Factures reliées à la main", "many2many", "account.move"),
+]
+
+
+def _kw(uid, models, model, method, args, kwargs=None):
+    return models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, model, method, args, kwargs or {})
+
+
+def ensure_schema(uid, models):
+    """Crée le modèle, les champs et les droits s'ils manquent. Ne modifie jamais l'existant."""
+    global _PRET
+    if _PRET:
+        return
+    ids = _kw(uid, models, "ir.model", "search", [[["model", "=", MODEL]]])
+    model_id = ids[0] if ids else _kw(uid, models, "ir.model", "create",
+                                      [{"name": "Demande CRM", "model": MODEL, "state": "manual"}])
+    existants = {f["name"] for f in _kw(uid, models, "ir.model.fields", "search_read",
+                                        [[["model_id", "=", model_id]]], {"fields": ["name"]})}
+    for nom, libelle, ttype, relation in CHAMPS:
+        if nom in existants:
+            continue
+        vals = {"model_id": model_id, "name": nom, "field_description": libelle, "ttype": ttype, "state": "manual"}
+        if relation:
+            vals["relation"] = relation
+        if ttype == "many2one":
+            vals["on_delete"] = "set null"
+        _kw(uid, models, "ir.model.fields", "create", [vals])
+        logging.info(f"CRM : champ {nom} créé")
+    if not _kw(uid, models, "ir.model.access", "search", [[["model_id", "=", model_id]]]):
+        grp = _kw(uid, models, "ir.model.data", "search_read",
+                  [[["module", "=", "base"], ["name", "=", "group_user"]]], {"fields": ["res_id"]})
+        _kw(uid, models, "ir.model.access", "create", [{
+            "name": "Demande CRM : utilisateurs internes", "model_id": model_id, "group_id": grp[0]["res_id"],
+            "perm_read": True, "perm_write": True, "perm_create": True, "perm_unlink": False}])
+    _PRET = True
+
+
+# ── Outils ────────────────────────────────────────────────
+
+def tel9(s):
+    d = re.sub(r"\D", "", s or "")
+    return d[-9:] if len(d) >= 9 else ""
+
+
+def email_ok(s):
+    s = (s or "").strip().lower()
+    return s if re.fullmatch(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", s) else ""
+
+
+def _maintenant():
+    return datetime.now(timezone.utc).strftime(FMT)
+
+
+def _decale(date, **delta):
+    return (datetime.strptime(date, FMT) + timedelta(**delta)).strftime(FMT)
+
+
+def canal_de(utm="", referrer="", partenaire=""):
+    u, r = (utm or "").lower(), (referrer or "").lower()
+    if partenaire:
+        return f"Partenaire : {partenaire}"
+    if "gclid" in u or "cpc" in u or "ppc" in u:
+        return "Google Ads"
+    if "email" in u or "newsletter" in u:
+        return "Email"
+    if re.search(r"google\.|bing\.|duckduckgo\.|qwant\.|ecosia\.", r):
+        return "Recherche naturelle"
+    if r and "pebpulse.be" not in r:
+        return "Site référent"
+    return "Direct"
+
+
+def _bloc(infos, titre):
+    """Lignes d'une section (MANDATAIRE, FACTURATION…) des informations du RDV."""
+    m = re.search(rf"^{titre}[ \t]*\n((?:.+\n?)*)", infos or "", re.M)
+    return m.group(1) if m else ""
+
+
+def _val(label, texte):
+    m = re.search(rf"^{label}[ \t]*:[ \t]*(.*)$", texte or "", re.M)
+    return m.group(1).strip() if m else ""
+
+
+def _chercher(uid, models, email, t9, extra):
+    """Demandes (hors doublons) ayant le même email ou le même téléphone."""
+    ident = []
+    if email:
+        ident.append(["x_studio_email", "=ilike", email])
+    if t9:
+        ident.append(["x_studio_tel9", "=", t9])
+    if not ident:
+        return []
+    dom = [["x_studio_doublon_de", "=", False]] + extra + (["|"] if len(ident) == 2 else []) + ident
+    return _kw(uid, models, MODEL, "search_read", [dom], {
+        "fields": ["id", "x_studio_adresse", "x_studio_soumis", "x_studio_rdv", "x_studio_events_vus",
+                   "x_studio_source", "x_studio_date", "x_studio_canal", "x_studio_nom"],
+        "order": "x_studio_date desc", "limit": 20})
+
+
+# ── RDV → demande (import, immeubles, conversion automatique) ──
+
+EV_FIELDS = ["id", "name", "create_date", "x_studio_adresse_du_bien",
+             "x_studio_informations_sur_le_bien", "x_studio_facture_liee"]
+
+
+def traiter_event(uid, models, ev, partenaire=""):
+    infos = ev.get("x_studio_informations_sur_le_bien") or ""
+    mand = _bloc(infos, "MANDATAIRE")
+    if not mand:
+        return None                                   # RDV encodé à la main : pas une demande du site
+    marque = f",{ev['id']},"
+    if _kw(uid, models, MODEL, "search_count", [[["x_studio_events_vus", "like", marque]]]):
+        return None                                   # déjà traité (même si délié depuis)
+
+    nom, email, tel = _val("Nom", mand), email_ok(_val("Email", mand)), _val("Tel", mand)
+    adresse = ev.get("x_studio_adresse_du_bien") or ""
+    cree = (ev.get("create_date") or _maintenant())[:19]
+    facture = ev.get("x_studio_facture_liee")
+    partenaire = partenaire or _val("Source", infos)
+    mission = ("Certificat électrique" if "SERVICE : Certificat Electrique" in infos
+               else "PEB + électrique" if "SERVICE : PEB + Certificat" in infos else "Certificat PEB")
+    complet = {"x_studio_soumis": True, "x_studio_rdv": ev["id"], "x_studio_statut": "converti",
+               "x_studio_adresse": adresse, "x_studio_mission": mission}
+
+    cands = _chercher(uid, models, email, tel9(tel), [["x_studio_date", "<=", _decale(cree, hours=2)],
+                                                      ["x_studio_date", ">=", _decale(cree, days=-90)]])
+    # 1) Immeuble : autre appartement de la même commande (même personne, même adresse, à 1 h près)
+    for c in cands:
+        if c["x_studio_rdv"] and c.get("x_studio_adresse") == adresse and c["x_studio_date"] >= _decale(cree, hours=-1):
+            vals = {"x_studio_events_vus": (c.get("x_studio_events_vus") or ",") + f"{ev['id']},"}
+            if facture:
+                vals["x_studio_factures"] = [[4, facture[0]]]
+            _kw(uid, models, MODEL, "write", [[c["id"]], vals])
+            return c["id"]
+    # 2) Conversion : demande existante sans RDV
+    for c in cands:
+        if not c["x_studio_rdv"]:
+            vals = dict(complet, x_studio_events_vus=(c.get("x_studio_events_vus") or ",") + f"{ev['id']},")
+            if not c.get("x_studio_nom") and nom:
+                vals.update(x_studio_nom=nom, x_name=nom)
+            if partenaire:
+                vals["x_studio_canal"] = canal_de(partenaire=partenaire)
+            _kw(uid, models, MODEL, "write", [[c["id"]], vals])
+            return c["id"]
+    # 3) Nouvelle demande
+    societe = _val("TVA", _bloc(infos, "FACTURATION"))
+    return _kw(uid, models, MODEL, "create", [dict(
+        complet, x_name=nom or email, x_studio_nom=nom, x_studio_email=email, x_studio_emails=email,
+        x_studio_tel=tel, x_studio_tel9=tel9(tel), x_studio_source="rdv", x_studio_date=cree,
+        x_studio_last_seen=cree, x_studio_type_client="Entreprise" if societe else "Particulier",
+        x_studio_message=_bloc(infos, "COMMENTAIRE CLIENT").strip(),
+        x_studio_canal=canal_de(partenaire=partenaire) if partenaire else "Inconnu",
+        x_studio_events_vus=marque)])
+
+
+def apres_rdv(event_id):
+    """Appelé par /pebepc/rdv/submit, en arrière-plan : ne doit jamais bloquer une réservation."""
+    if not (ACTIF and event_id):
+        return
+
+    def travail():
+        try:
+            uid, models = odoo_connect()
+            with _LOCK:
+                ensure_schema(uid, models)
+                ev = _kw(uid, models, "calendar.event", "read", [[event_id]], {"fields": EV_FIELDS})
+                if ev:
+                    traiter_event(uid, models, ev[0])
+        except Exception as e:
+            logging.warning(f"CRM apres_rdv {event_id}: {e}")
+
+    threading.Thread(target=travail, daemon=True).start()
+
+
+def synchroniser():
+    """Rattrapage : RDV du site des 365 derniers jours qui n'ont pas encore de demande."""
+    uid, models = odoo_connect()
+    with _LOCK:
+        ensure_schema(uid, models)
+        vus = set()
+        for d in _kw(uid, models, MODEL, "search_read", [[["x_studio_events_vus", "!=", False]]],
+                     {"fields": ["x_studio_events_vus"]}):
+            vus.update(int(x) for x in d["x_studio_events_vus"].split(",") if x)
+    depuis = (datetime.now(timezone.utc) - timedelta(days=365)).strftime(FMT)
+    evs = _kw(uid, models, "calendar.event", "search_read",
+              [[["create_date", ">=", depuis], ["x_studio_informations_sur_le_bien", "ilike", "MANDATAIRE"],
+                "|", ["active", "=", True], ["active", "=", False]]],
+              {"fields": EV_FIELDS, "order": "create_date asc", "limit": 3000, "context": {"active_test": False}})
+    n = 0
+    for ev in evs:
+        if ev["id"] in vus:
+            continue
+        try:
+            with _LOCK:
+                n += bool(traiter_event(uid, models, ev))
+        except Exception as e:
+            logging.warning(f"CRM event {ev['id']}: {e}")
+    return n
+
+
+async def boucle():
+    if not ACTIF:
+        return
+    await asyncio.sleep(60)
+    while True:
+        try:
+            n = await asyncio.to_thread(synchroniser)
+            logging.info(f"CRM : {n} RDV rattaché(s) à une demande")
+        except Exception as e:
+            logging.error(f"CRM synchronisation: {e}")
+        await asyncio.sleep(600)
+
+
+# ── Traceur de formulaires (public) ───────────────────────
+
+class Trace(BaseModel):
+    key: str
+    source: str = "contact"
+    page: str = ""
+    soumis: bool = False
+    champs: dict = {}
+    utm: str = ""
+    referrer: str = ""
+    landing: str = ""
+
+
+_HITS = {}
+
+
+def _trop(ip):
+    """Limite simple : 30 envois par minute et par adresse, 300 au total."""
+    now = time.time()
+    for k in [k for k, v in _HITS.items() if now - v[-1] > 60]:
+        del _HITS[k]
+    for k, maxi in ((ip, 30), ("*", 300)):
+        v = [t for t in _HITS.get(k, []) if now - t < 60]
+        if len(v) >= maxi:
+            return True
+        _HITS[k] = v + [now]
+    return False
+
+
+def lire_champs(champs):
+    """Reconnaît email, téléphone, nom, adresse et message quel que soit le nom des champs."""
+    c = {str(k)[:60]: str(v).strip()[:1000] for k, v in list(champs.items())[:40] if str(v).strip()}
+
+    def prem(motif, sauf=r"(?!)"):
+        return next((v for k, v in c.items() if re.search(motif, k, re.I) and not re.search(sauf, k, re.I)), "")
+
+    autres = r"contact|fact|place|cle|clé|partner_name|company"
+    email = email_ok(prem(r"mail", autres)) or email_ok(prem(r"mail"))
+    tel = prem(r"tel|tél|phone|gsm", autres) or prem(r"tel|tél|phone|gsm")
+    nom = " ".join(x for x in (prem(r"pr[eé]nom|first", autres),
+                               prem(r"(^|[^é])nom|name", autres + r"|pr[eé]nom|first|user|file")) if x)
+    rue = prem(r"rue|street|adresse|address", autres + r"|mail")
+    ville = " ".join(x for x in (prem(r"(^|_|-)(cp|zip)($|_|-)|postal", autres),
+                                 prem(r"ville|city|commune", autres)) if x)
+    return {"email": email, "tel": tel, "nom": nom, "adresse": ", ".join(x for x in (rue, ville) if x),
+            "message": prem(r"message|description|comment|question|infos"), "brut": c}
+
+
+def enregistrer_trace(uid, models, t):
+    d = lire_champs(t.champs)
+    t9 = tel9(d["tel"])
+    key = re.sub(r"[^A-Za-z0-9\-]", "", t.key)[:64]
+    if len(key) < 8:
+        return False
+    now = _maintenant()
+    champs = ["id", "x_studio_soumis", "x_studio_rdv", "x_studio_date"]
+    existant = _kw(uid, models, MODEL, "search_read", [[["x_studio_lead_key", "=", key]]],
+                   {"fields": champs, "limit": 1})
+    par_cle = bool(existant)
+    if not existant and (d["email"] or t9):
+        source = "rdv" if t.source == "rdv" else "contact"
+        # Après un envoi, une nouvelle session ne crée pas de deuxième demande (24 h) ;
+        # une saisie reprise complète la demande abandonnée des 7 derniers jours.
+        recents = _chercher(uid, models, d["email"], t9, [["x_studio_source", "=", source],
+                            ["x_studio_date", ">=", _decale(now, days=-7)]])
+        envoyes = [c for c in recents if c["x_studio_soumis"] and c["x_studio_date"] >= _decale(now, days=-1)]
+        if envoyes and not t.soumis:
+            _kw(uid, models, MODEL, "write", [[envoyes[0]["id"]], {"x_studio_last_seen": now}])
+            return True
+        existant = envoyes[:1] or [c for c in recents if not c["x_studio_soumis"]][:1]
+    if not existant and not (d["email"] or t9):
+        return False
+
+    vals = {"x_studio_last_seen": now}
+    for champ, v in (("x_studio_nom", d["nom"]), ("x_studio_email", d["email"]), ("x_studio_emails", d["email"]),
+                     ("x_studio_tel", d["tel"]), ("x_studio_tel9", t9), ("x_studio_adresse", d["adresse"]),
+                     ("x_studio_message", d["message"])):
+        if v:
+            vals[champ] = v
+    if d["nom"] or d["email"]:
+        vals["x_name"] = d["nom"] or d["email"]
+    if d["brut"]:
+        vals["x_studio_payload"] = json.dumps(d["brut"], ensure_ascii=False)
+    if t.utm or t.referrer:
+        vals.update(x_studio_utm=t.utm[:300], x_studio_referrer=t.referrer[:300],
+                    x_studio_landing=t.landing[:300])
+    if t.utm or t.referrer or t.landing:
+        vals["x_studio_canal"] = canal_de(t.utm, t.referrer)
+    if t.soumis:
+        vals["x_studio_soumis"] = True
+
+    if existant:
+        e = existant[0]
+        if e["x_studio_soumis"] and not t.soumis:      # ne jamais écraser une demande envoyée
+            vals = {"x_studio_last_seen": now}
+        elif e["x_studio_soumis"] and not par_cle:     # retrouvée par email : on ne touche qu'à la provenance
+            vals = {k: v for k, v in vals.items()
+                    if k in ("x_studio_last_seen", "x_studio_canal", "x_studio_utm", "x_studio_referrer", "x_studio_landing")}
+        if str(vals.get("x_studio_canal", "")) and e.get("x_studio_rdv"):
+            partenaire = _kw(uid, models, MODEL, "read", [[e["id"]]], {"fields": ["x_studio_canal"]})
+            if str(partenaire[0].get("x_studio_canal") or "").startswith("Partenaire"):
+                del vals["x_studio_canal"]
+        _kw(uid, models, MODEL, "write", [[e["id"]], vals])
+    else:
+        vals.update(x_studio_lead_key=key, x_studio_date=now, x_studio_statut="ouvert",
+                    x_studio_source="rdv" if t.source == "rdv" else "contact", x_studio_page=t.page[:200])
+        _kw(uid, models, MODEL, "create", [vals])
+    return True
+
+
+@router.post("/pebepc/crm/track")
+def track(t: Trace, request: Request):
+    ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "?")).split(",")[0].strip()
+    if not ACTIF or _trop(ip):
+        return {"ok": False}
+    d = lire_champs(t.champs)
+    if not (d["email"] or tel9(d["tel"]) or t.soumis):
+        return {"ok": False}                           # rien d'identifiant : on n'interroge pas Odoo
+    try:
+        uid, models = odoo_connect()
+        with _LOCK:
+            ensure_schema(uid, models)
+            return {"ok": enregistrer_trace(uid, models, t)}
+    except Exception as e:
+        logging.warning(f"CRM track: {e}")
+        return {"ok": False}

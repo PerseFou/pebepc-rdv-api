@@ -15,6 +15,7 @@ from typing import Optional, List
 from odoo_client import odoo_connect, get_mission_info, ODOO_DB, ODOO_USER, ODOO_PASSWORD, EXPERT_NAME, SENDER_NAME, SENDER_EMAIL, SENDER_TITLE, SITE_URL
 from mcp_server import mcp
 import travel
+import crm
 
 logging.basicConfig(level=logging.INFO)
 
@@ -25,9 +26,11 @@ mcp_app = mcp.streamable_http_app()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     task = asyncio.create_task(_payment_loop())   # rapport définitif : e-mails « prêt », rappels, envoi au paiement
+    crm_task = asyncio.create_task(crm.boucle())  # CRM : RDV du site -> demandes
     async with mcp.session_manager.run():
         yield
     task.cancel()
+    crm_task.cancel()
 
 
 class MCPAuthMiddleware:
@@ -65,6 +68,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(MCPAuthMiddleware)
+app.include_router(crm.router)   # CRM : traceur de formulaires
 
 RAILWAY_URL = os.getenv("RAILWAY_URL", "https://web-production-5789.up.railway.app")
 
@@ -980,6 +984,7 @@ def submit_rdv(req: SubmitRequest):
                 _write_partenaire(models, uid, event_id, partenaire)
                 _write_sur_place(models, uid, event_id, req)
                 _attrib_note(models, uid, event_id, attrib_note)
+                crm.apres_rdv(event_id)
             except Exception as e:
                 logging.warning(f"Event certificat electrique: {e}")
 
@@ -1024,6 +1029,7 @@ def submit_rdv(req: SubmitRequest):
                 models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, "calendar.event", "write", [[event_id], {"x_studio_facture_liee": invoice_id}])
             except Exception as e:
                 logging.warning(f"Lien facture event: {e}")
+        crm.apres_rdv(event_id)
 
         # ── Mail notification Armine ──
         express_label = " ⚡ EXPRESS" if is_express else ""
