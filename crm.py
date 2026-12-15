@@ -119,18 +119,45 @@ def _decale(date, **delta):
     return (datetime.strptime(date, FMT) + timedelta(**delta)).strftime(FMT)
 
 
+# (motif sur le nom de domaine du referrer ou utm_source, canal)
+IA = [(r"chatgpt|openai", "ChatGPT"), (r"perplexity", "Perplexity"), (r"claude\.ai|anthropic", "Claude"),
+      (r"gemini|bard", "Gemini"), (r"copilot|bing\.com/chat", "Copilot"), (r"mistral|deepseek|you\.com|phind", "Autre IA")]
+SOCIAL = [(r"facebook|fb\.com|instagram|meta", "Facebook / Instagram"), (r"linkedin|lnkd", "LinkedIn"),
+          (r"tiktok", "TikTok"), (r"youtube|youtu\.be", "YouTube"), (r"pinterest", "Pinterest"), (r"twitter|t\.co|x\.com", "X")]
+MOTEURS = [(r"google", "Google (recherche naturelle)"), (r"bing", "Bing"), (r"duckduckgo", "DuckDuckGo"),
+           (r"qwant", "Qwant"), (r"ecosia", "Ecosia"), (r"yahoo", "Yahoo")]
+
+
+def _parse_utm(utm):
+    return {k.lower(): v.lower() for k, _, v in (p.partition("=") for p in (utm or "").split("&")) if k}
+
+
 def canal_de(utm="", referrer="", partenaire=""):
-    u, r = (utm or "").lower(), (referrer or "").lower()
+    """Canal d'origine : partenaire, Google Ads, IA (ChatGPT…), recherche naturelle, réseaux, email, site référent, direct."""
     if partenaire:
         return f"Partenaire : {partenaire}"
-    if "gclid" in u or "cpc" in u or "ppc" in u:
+    u, r = _parse_utm(utm), (referrer or "").lower()
+    src, medium = u.get("utm_source", ""), u.get("utm_medium", "")
+    if "gclid" in u or "gbraid" in u or "wbraid" in u or medium in ("cpc", "ppc", "paid", "paidsearch") and "google" in src:
         return "Google Ads"
-    if "email" in u or "newsletter" in u:
+    if medium in ("cpc", "ppc", "paid", "paidsearch"):
+        return f"Publicité ({src or 'autre'})"
+    if "fbclid" in u or "msclkid" in u:
+        return "Facebook / Instagram" if "fbclid" in u else "Bing Ads"
+    for motif, nom in IA:                       # ChatGPT ajoute lui-même utm_source=chatgpt.com à ses liens
+        if re.search(motif, src) or re.search(motif, r):
+            return nom
+    if medium in ("email", "newsletter", "mail") or src in ("email", "newsletter", "mailing"):
         return "Email"
-    if re.search(r"google\.|bing\.|duckduckgo\.|qwant\.|ecosia\.", r):
-        return "Recherche naturelle"
+    for motif, nom in SOCIAL:
+        if re.search(motif, src) or re.search(motif, r):
+            return nom
+    for motif, nom in MOTEURS:
+        if re.search(motif, r) or (re.search(motif, src) and not r):
+            return nom
     if r and "pebpulse.be" not in r:
-        return "Site référent"
+        host = re.sub(r"^https?://(www\.)?", "", r).split("/")[0]
+        return f"Site référent : {host}"
     return "Direct"
 
 
@@ -320,7 +347,7 @@ def lire_champs(champs):
     ville = " ".join(x for x in (prem(r"(^|_|-)(cp|zip)($|_|-)|postal", autres),
                                  prem(r"ville|city|commune", autres)) if x)
     return {"email": email, "tel": tel, "nom": nom, "adresse": ", ".join(x for x in (rue, ville) if x),
-            "message": prem(r"message|description|comment|question|infos"), "brut": c}
+            "message": " — ".join(x for x in (prem(r"subject|sujet|objet"), prem(r"message|description|comment|question|infos")) if x), "brut": c}
 
 
 def enregistrer_trace(uid, models, t):
