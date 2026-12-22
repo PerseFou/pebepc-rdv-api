@@ -165,6 +165,10 @@ class SubmitRequest(BaseModel):
     infos_supp: Optional[str] = ""
     # Commande sans créneau (ex. certificat électrique) : disponibilités en texte libre
     disponibilites: Optional[str] = ""
+    # Provenance du visiteur, ajoutée par le traceur du site (CRM) : voir crm.py
+    crm_utm: Optional[str] = ""
+    crm_referrer: Optional[str] = ""
+    crm_landing: Optional[str] = ""
 
 
 class RefuseRequest(BaseModel):
@@ -984,7 +988,7 @@ def submit_rdv(req: SubmitRequest):
                 _write_partenaire(models, uid, event_id, partenaire)
                 _write_sur_place(models, uid, event_id, req)
                 _attrib_note(models, uid, event_id, attrib_note)
-                crm.apres_rdv(event_id)
+                crm.apres_rdv(event_id, req.crm_utm or '', req.crm_referrer or '', req.crm_landing or '')
             except Exception as e:
                 logging.warning(f"Event certificat electrique: {e}")
 
@@ -1029,7 +1033,7 @@ def submit_rdv(req: SubmitRequest):
                 models.execute_kw(ODOO_DB, uid, ODOO_PASSWORD, "calendar.event", "write", [[event_id], {"x_studio_facture_liee": invoice_id}])
             except Exception as e:
                 logging.warning(f"Lien facture event: {e}")
-        crm.apres_rdv(event_id)
+        crm.apres_rdv(event_id, req.crm_utm or '', req.crm_referrer or '', req.crm_landing or '')
 
         # ── Mail notification Armine ──
         express_label = " ⚡ EXPRESS" if is_express else ""

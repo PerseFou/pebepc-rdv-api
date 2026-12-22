@@ -40,6 +40,7 @@ CHAMPS = [
     ("x_studio_adresse", "Adresse du bien", "char", None),
     ("x_studio_type_client", "Type de client", "char", None),
     ("x_studio_mission", "Mission", "char", None),
+    ("x_studio_intervention", "Intervention", "char", None),
     ("x_studio_message", "Message", "text", None),
     ("x_studio_payload", "Champs saisis (JSON)", "text", None),
     ("x_studio_source", "Source", "char", None),
@@ -100,6 +101,15 @@ def ensure_schema(uid, models):
 
 
 # ── Outils ────────────────────────────────────────────────
+
+INTERNES = [x.strip().lower() for x in os.getenv("CRM_INTERNES", "pebpulse.be,pebepc.be,pebepc.com").split(",") if x.strip()]
+
+
+def interne(email):
+    """Adresse de l'équipe : jamais une demande (tests, RDV encodés par l'équipe)."""
+    e = (email or "").strip().lower()
+    return any(e.endswith("@" + d) for d in INTERNES)
+
 
 def tel9(s):
     d = re.sub(r"\D", "", s or "")
@@ -184,7 +194,7 @@ def _chercher(uid, models, email, t9, extra):
     dom = [["x_studio_doublon_de", "=", False]] + extra + (["|"] if len(ident) == 2 else []) + ident
     return _kw(uid, models, MODEL, "search_read", [dom], {
         "fields": ["id", "x_studio_adresse", "x_studio_soumis", "x_studio_rdv", "x_studio_events_vus",
-                   "x_studio_source", "x_studio_date", "x_studio_canal", "x_studio_nom"],
+                   "x_studio_source", "x_studio_date", "x_studio_canal", "x_studio_nom", "x_studio_mission", "x_studio_etape"],
         "order": "x_studio_date desc", "limit": 20})
 
 
@@ -194,7 +204,7 @@ EV_FIELDS = ["id", "name", "create_date", "x_studio_adresse_du_bien",
              "x_studio_informations_sur_le_bien", "x_studio_facture_liee"]
 
 
-def traiter_event(uid, models, ev, partenaire=""):
+def traiter_event(uid, models, ev, partenaire="", prov=None):
     infos = ev.get("x_studio_informations_sur_le_bien") or ""
     mand = _bloc(infos, "MANDATAIRE")
     if not mand:
@@ -204,6 +214,8 @@ def traiter_event(uid, models, ev, partenaire=""):
         return None                                   # déjà traité (même si délié depuis)
 
     nom, email, tel = _val("Nom", mand), email_ok(_val("Email", mand)), _val("Tel", mand)
+    if interne(email):
+        return None
     adresse = ev.get("x_studio_adresse_du_bien") or ""
     cree = (ev.get("create_date") or _maintenant())[:19]
     facture = ev.get("x_studio_facture_liee")
@@ -227,6 +239,8 @@ def traiter_event(uid, models, ev, partenaire=""):
     for c in cands:
         if not c["x_studio_rdv"]:
             vals = dict(complet, x_studio_events_vus=(c.get("x_studio_events_vus") or ",") + f"{ev['id']},")
+            if c.get("x_studio_mission"):            # le service choisi dans le formulaire de contact prime
+                vals.pop("x_studio_mission")
             if not c.get("x_studio_nom") and nom:
                 vals.update(x_studio_nom=nom, x_name=nom)
             if partenaire:
@@ -235,16 +249,20 @@ def traiter_event(uid, models, ev, partenaire=""):
             return c["id"]
     # 3) Nouvelle demande
     societe = _val("TVA", _bloc(infos, "FACTURATION"))
+    prov = prov or {}
+    canal = (canal_de(partenaire=partenaire) if partenaire
+             else canal_de(prov.get("utm", ""), prov.get("referrer", "")) if (prov.get("landing") or prov.get("utm") or prov.get("referrer"))
+             else "Inconnu")
     return _kw(uid, models, MODEL, "create", [dict(
         complet, x_name=nom or email, x_studio_nom=nom, x_studio_email=email, x_studio_emails=email,
         x_studio_tel=tel, x_studio_tel9=tel9(tel), x_studio_source="rdv", x_studio_date=cree,
         x_studio_last_seen=cree, x_studio_type_client="Entreprise" if societe else "Particulier",
         x_studio_message=_bloc(infos, "COMMENTAIRE CLIENT").strip(),
-        x_studio_canal=canal_de(partenaire=partenaire) if partenaire else "Inconnu",
-        x_studio_events_vus=marque)])
+        x_studio_canal=canal, x_studio_utm=(prov.get("utm") or "")[:300], x_studio_referrer=(prov.get("referrer") or "")[:300],
+        x_studio_landing=(prov.get("landing") or "")[:300], x_studio_events_vus=marque)])
 
 
-def apres_rdv(event_id):
+def apres_rdv(event_id, utm="", referrer="", landing=""):
     """Appelé par /pebepc/rdv/submit, en arrière-plan : ne doit jamais bloquer une réservation."""
     if not (ACTIF and event_id):
         return
@@ -256,7 +274,7 @@ def apres_rdv(event_id):
                 ensure_schema(uid, models)
                 ev = _kw(uid, models, "calendar.event", "read", [[event_id]], {"fields": EV_FIELDS})
                 if ev:
-                    traiter_event(uid, models, ev[0])
+                    traiter_event(uid, models, ev[0], prov={"utm": utm, "referrer": referrer, "landing": landing})
         except Exception as e:
             logging.warning(f"CRM apres_rdv {event_id}: {e}")
 
@@ -313,6 +331,7 @@ class Trace(BaseModel):
     utm: str = ""
     referrer: str = ""
     landing: str = ""
+    lead: int = 0          # demande du CRM à l'origine d'un formulaire pré-rempli (bouton « Prendre RDV »)
 
 
 _HITS = {}
@@ -346,12 +365,19 @@ def lire_champs(champs):
     rue = prem(r"rue|street|adresse|address", autres + r"|mail")
     ville = " ".join(x for x in (prem(r"(^|_|-)(cp|zip)($|_|-)|postal", autres),
                                  prem(r"ville|city|commune", autres)) if x)
-    return {"email": email, "tel": tel, "nom": nom, "adresse": ", ".join(x for x in (rue, ville) if x),
+    mission = prem(r"type de mission|^service|^mission")
+    autre = prem(r"autre service|pr[eé]cisez")
+    if autre and (not mission or mission.lower().startswith("autre")):
+        mission = f"Autre : {autre}"
+    return {"type_client": prem(r"type de client"), "mission": mission, "intervention": prem(r"intervention"),
+            "email": email, "tel": tel, "nom": nom, "adresse": ", ".join(x for x in (rue, ville) if x),
             "message": " — ".join(x for x in (prem(r"subject|sujet|objet"), prem(r"message|description|comment|question|infos")) if x), "brut": c}
 
 
 def enregistrer_trace(uid, models, t):
     d = lire_champs(t.champs)
+    if interne(d["email"]):
+        return False
     t9 = tel9(d["tel"])
     key = re.sub(r"[^A-Za-z0-9\-]", "", t.key)[:64]
     if len(key) < 8:
@@ -361,6 +387,10 @@ def enregistrer_trace(uid, models, t):
     existant = _kw(uid, models, MODEL, "search_read", [[["x_studio_lead_key", "=", key]]],
                    {"fields": champs, "limit": 1})
     par_cle = bool(existant)
+    if not existant and t.lead and d["email"]:       # formulaire ouvert depuis la fiche d'une demande : on la complète
+        fiche = _kw(uid, models, MODEL, "read", [[t.lead]], {"fields": ["id", "x_studio_email", "x_studio_soumis", "x_studio_rdv", "x_studio_date"]})
+        if fiche and (fiche[0].get("x_studio_email") or "").lower() == d["email"]:
+            existant, par_cle = fiche, True
     if not existant and (d["email"] or t9):
         source = "rdv" if t.source == "rdv" else "contact"
         # Après un envoi, une nouvelle session ne crée pas de deuxième demande (24 h) ;
@@ -376,7 +406,8 @@ def enregistrer_trace(uid, models, t):
         return False
 
     vals = {"x_studio_last_seen": now}
-    for champ, v in (("x_studio_nom", d["nom"]), ("x_studio_email", d["email"]), ("x_studio_emails", d["email"]),
+    for champ, v in (("x_studio_type_client", d["type_client"]), ("x_studio_mission", d["mission"]),
+                     ("x_studio_intervention", d["intervention"]), ("x_studio_nom", d["nom"]), ("x_studio_email", d["email"]), ("x_studio_emails", d["email"]),
                      ("x_studio_tel", d["tel"]), ("x_studio_tel9", t9), ("x_studio_adresse", d["adresse"]),
                      ("x_studio_message", d["message"])):
         if v:
