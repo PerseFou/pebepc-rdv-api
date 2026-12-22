@@ -7,6 +7,7 @@ Tout ce qu'Odoo Online ne peut pas faire sans code Studio vit ici :
 La page /crm (vue QWeb) lit et écrit ensuite directement dans Odoo.
 """
 import asyncio
+import html
 import json
 import logging
 import os
@@ -194,7 +195,8 @@ def _chercher(uid, models, email, t9, extra):
     dom = [["x_studio_doublon_de", "=", False]] + extra + (["|"] if len(ident) == 2 else []) + ident
     return _kw(uid, models, MODEL, "search_read", [dom], {
         "fields": ["id", "x_studio_adresse", "x_studio_soumis", "x_studio_rdv", "x_studio_events_vus",
-                   "x_studio_source", "x_studio_date", "x_studio_canal", "x_studio_nom", "x_studio_mission", "x_studio_etape"],
+                   "x_studio_source", "x_studio_date", "x_studio_canal", "x_studio_nom", "x_studio_mission", "x_studio_etape",
+                   "x_studio_lead_key", "x_studio_message"],
         "order": "x_studio_date desc", "limit": 20})
 
 
@@ -304,7 +306,98 @@ def synchroniser():
                 n += bool(traiter_event(uid, models, ev))
         except Exception as e:
             logging.warning(f"CRM event {ev['id']}: {e}")
+    try:
+        c = importer_contacts(uid, models)
+        logging.info(f"CRM : {c} message(s) du formulaire de contact importé(s)")
+    except Exception as e:                               # e-mails non lisibles : les RDV restent synchronisés
+        logging.warning(f"CRM messages de contact: {e}")
     return n
+
+
+# ── Messages du formulaire de contact (e-mails mail.mail créés par le site) ──
+# Récupère l'historique et rattrape les visiteurs dont le traceur est bloqué.
+
+_MAILS_LUS = False
+BOITE = os.getenv("CRM_BOITE_CONTACT", "info@pebpulse.be")
+CLES_MAIL = re.compile(r"^(name|phone|company|description|Type de client|Type de mission|Autre service|Adresse du bien|email_from)[ \t]*:[ \t]*(.*)$", re.I)
+
+
+def lire_mail(corps):
+    """« clé : valeur » par ligne ; une ligne sans clé connue prolonge la précédente (message sur plusieurs lignes)."""
+    texte = html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>|</p>|</div>", "\n", corps or "", flags=re.I)))
+    champs, cle = {}, None
+    for ligne in texte.splitlines():
+        ligne = ligne.replace("\xa0", " ").strip()
+        m = CLES_MAIL.match(ligne)
+        if m:
+            cle = m.group(1)
+            champs[cle] = m.group(2).strip()
+        elif re.match(r"^_{5,}$", ligne):                 # séparateur des métadonnées ajoutées par Odoo
+            cle = None
+        elif cle == "description" and ligne:
+            champs[cle] += "\n" + ligne
+    return champs
+
+
+def importer_contacts(uid, models):
+    global _MAILS_LUS
+    depuis = (datetime.now(timezone.utc) - timedelta(days=2 if _MAILS_LUS else 365)).strftime(FMT)
+    mails = _kw(uid, models, "mail.mail", "search_read",
+                [[["email_to", "ilike", BOITE], ["create_date", ">=", depuis]]],
+                {"fields": ["subject", "body_html", "reply_to", "create_date"], "order": "create_date asc", "limit": 2000})
+    n = 0
+    for m in mails:
+        try:
+            with _LOCK:
+                n += bool(importer_mail(uid, models, m))
+        except Exception as e:
+            logging.warning(f"CRM mail {m['id']}: {e}")
+    _MAILS_LUS = True
+    return n
+
+
+def importer_mail(uid, models, m):
+    champs = lire_mail(m.get("body_html"))
+    if len(champs) < 2 or "name" not in {k.lower() for k in champs}:
+        return False                                      # autre e-mail envoyé à la même boîte
+    adr = re.search(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", m.get("reply_to") or "")
+    if adr:
+        champs["email_from"] = adr.group(0)
+    d = lire_champs(champs)
+    t9, quand, cle = tel9(d["tel"]), m["create_date"][:19], f"mail-{m['id']}"
+    if not (d["email"] or t9) or interne(d["email"]):
+        return False
+    if _kw(uid, models, MODEL, "search_count", [[["x_studio_lead_key", "=", cle]]]):
+        return False
+    vals = {"x_studio_soumis": True}
+    for champ, v in (("x_studio_type_client", d["type_client"]), ("x_studio_mission", d["mission"]), ("x_studio_message", d["message"])):
+        if v:
+            vals[champ] = v
+    # 1) Déjà suivie par le traceur : on marque seulement l'envoi
+    for c in _chercher(uid, models, d["email"], t9, [["x_studio_source", "=", "contact"],
+                       ["x_studio_date", ">=", _decale(quand, days=-7)], ["x_studio_date", "<=", _decale(quand, days=1)]]):
+        if not c["x_studio_soumis"]:
+            _kw(uid, models, MODEL, "write", [[c["id"]], vals])
+        return False
+    # 2) A réservé en ligne ensuite : la même carte devient une demande de contact convertie
+    suite = [c for c in _chercher(uid, models, d["email"], t9, [["x_studio_source", "=", "rdv"],
+             ["x_studio_date", ">=", quand], ["x_studio_date", "<=", _decale(quand, days=90)]]) if c["x_studio_rdv"]]
+    if suite:
+        c = suite[-1]
+        maj = {"x_studio_source": "contact", "x_studio_date": quand}
+        if not c.get("x_studio_message") and d["message"]:
+            maj["x_studio_message"] = d["message"]
+        if not c.get("x_studio_lead_key"):
+            maj["x_studio_lead_key"] = cle
+        _kw(uid, models, MODEL, "write", [[c["id"]], maj])
+        return True
+    # 3) Nouvelle demande
+    vals.update(x_name=d["nom"] or d["email"] or d["tel"], x_studio_nom=d["nom"], x_studio_email=d["email"], x_studio_emails=d["email"],
+                x_studio_tel=d["tel"], x_studio_tel9=t9, x_studio_adresse=d["adresse"], x_studio_lead_key=cle,
+                x_studio_date=quand, x_studio_last_seen=quand, x_studio_statut="ouvert", x_studio_source="contact",
+                x_studio_page="/contactus", x_studio_canal="Inconnu", x_studio_payload=json.dumps(d["brut"], ensure_ascii=False))
+    _kw(uid, models, MODEL, "create", [vals])
+    return True
 
 
 async def boucle():
