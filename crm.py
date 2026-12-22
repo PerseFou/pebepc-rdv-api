@@ -367,11 +367,13 @@ def lire_champs(champs):
                                  prem(r"ville|city|commune", autres)) if x)
     mission = prem(r"type de mission|^service|^mission")
     autre = prem(r"autre service|pr[eé]cisez")
+    societe = prem(r"^(company|soci[eé]t[eé]|entreprise)$")
     if autre and (not mission or mission.lower().startswith("autre")):
         mission = f"Autre : {autre}"
     return {"type_client": prem(r"type de client"), "mission": mission, "intervention": prem(r"intervention"),
             "email": email, "tel": tel, "nom": nom, "adresse": ", ".join(x for x in (rue, ville) if x),
-            "message": " — ".join(x for x in (prem(r"subject|sujet|objet"), prem(r"message|description|comment|question|infos")) if x), "brut": c}
+            "message": " — ".join(x for x in (prem(r"subject|sujet|objet"), prem(r"message|description|comment|question|infos"),
+                                                              f"Société : {societe}" if societe else "") if x), "brut": c}
 
 
 def enregistrer_trace(uid, models, t):
